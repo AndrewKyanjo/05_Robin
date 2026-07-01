@@ -1,51 +1,37 @@
 import MetaTrader5 as mt5
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional, Dict, List
 import logging
 
 logger = logging.getLogger(__name__)
 
 class MT5Client:
-    """Singleton wrapper around MetaTrader5 connection."""
-
     def __init__(self):
         self.connected = False
 
-    def initialize(self, path: str = None) -> bool:
-        """Initialize MT5 terminal connection."""
+    def initialize(self, path=None) -> bool:
         if not mt5.initialize(path=path):
-            logger.error(f"initialize() failed, error code = {mt5.last_error()}")
-            self.connected = False
+            logger.error(f"Init failed: {mt5.last_error()}")
             return False
         self.connected = True
         return True
 
-    def login(self, account: int, password: str, server: str) -> bool:
-        """Log in to trading account."""
-        if not self.connected:
-            logger.error("MT5 not initialized")
+    def login(self, account, password, server) -> bool:
+        if not mt5.login(account, password=password, server=server):
+            logger.error(f"Login failed: {mt5.last_error()}")
             return False
-        authorized = mt5.login(account, password=password, server=server)
-        if not authorized:
-            logger.error(f"Login failed, error code = {mt5.last_error()}")
-            return False
-        logger.info(f"Logged in as {account} on {server}")
+        logger.info(f"Logged in as {account}")
         return True
 
     def shutdown(self):
-        """Shutdown MT5 connection."""
         mt5.shutdown()
         self.connected = False
 
     def get_account_info(self):
-        """Return current account info."""
-        if not self.connected:
-            return None
-        return mt5.account_info()
+        return mt5.account_info() if self.connected else None
 
-    def get_positions(self, symbol: str = None) -> pd.DataFrame:
-        """Fetch open positions as DataFrame."""
+    def get_positions(self, symbol=None):
         if symbol:
             positions = mt5.positions_get(symbol=symbol)
         else:
@@ -55,44 +41,31 @@ class MT5Client:
         df = pd.DataFrame(list(positions), columns=positions[0]._asdict().keys())
         return df
 
-    def get_historical_data(
-        self, symbol: str, timeframe: int, start: datetime, end: datetime = None
-    ) -> pd.DataFrame:
-        """Download historical rates."""
+    def get_historical_data(self, symbol, timeframe: str, start: datetime, end=None) -> pd.DataFrame:
+        tf = self._timeframe_to_mt5(timeframe)
         if end is None:
             end = datetime.now()
-        rates = mt5.copy_rates_range(symbol, timeframe, start, end)
+        rates = mt5.copy_rates_range(symbol, tf, start, end)
         if rates is None:
-            logger.error(f"Failed to get rates for {symbol}, error: {mt5.last_error()}")
             return pd.DataFrame()
         df = pd.DataFrame(rates)
         df['time'] = pd.to_datetime(df['time'], unit='s')
         return df
 
-    def get_tick(self, symbol: str) -> Optional[mt5.Tick]:
-        """Get latest tick for a symbol."""
-        tick = mt5.symbol_info_tick(symbol)
-        if tick is None:
-            logger.debug(f"Failed to get tick for {symbol}")
-        return tick
+    def get_tick(self, symbol):
+        return mt5.symbol_info_tick(symbol)
 
-    def place_order(
-        self,
-        symbol: str,
-        order_type: str,  # 'buy' or 'sell'
-        volume: float,
-        sl: float = 0.0,
-        tp: float = 0.0,
-        comment: str = "forex_bot",
-    ) -> Optional[int]:
-        """Send a market order. Returns ticket number if successful."""
+    def place_order(self, symbol, order_type, volume, sl=0.0, tp=0.0, comment="") -> Optional[int]:
+        tick = self.get_tick(symbol)
+        if tick is None:
+            return None
         if order_type.lower() == 'buy':
             request = {
                 "action": mt5.TRADE_ACTION_DEAL,
                 "symbol": symbol,
                 "volume": volume,
                 "type": mt5.ORDER_TYPE_BUY,
-                "price": mt5.symbol_info_tick(symbol).ask,
+                "price": tick.ask,
                 "sl": sl,
                 "tp": tp,
                 "deviation": 10,
@@ -107,7 +80,7 @@ class MT5Client:
                 "symbol": symbol,
                 "volume": volume,
                 "type": mt5.ORDER_TYPE_SELL,
-                "price": mt5.symbol_info_tick(symbol).bid,
+                "price": tick.bid,
                 "sl": sl,
                 "tp": tp,
                 "deviation": 10,
@@ -116,20 +89,69 @@ class MT5Client:
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
-
         result = mt5.order_send(request)
         if result.retcode != mt5.TRADE_RETCODE_DONE:
-            logger.error(f"Order failed: {result.comment}, retcode={result.retcode}")
+            logger.error(f"Order failed: {result.comment}")
             return None
-        logger.info(f"Order placed: ticket={result.order}, volume={volume}, sl={sl}, tp={tp}")
+        logger.info(f"Order placed: ticket={result.order}, {order_type} {volume} {symbol}")
         return result.order
 
-    def get_symbol_info(self, symbol: str):
-        """Get symbol info."""
+    def close_partial(self, ticket, volume) -> bool:
+        """Close a portion of an existing position."""
+        pos = mt5.positions_get(ticket=ticket)
+        if not pos:
+            return False
+        pos = pos[0]
+        symbol_info = mt5.symbol_info(pos.symbol)
+        if not symbol_info:
+            return False
+        tick = self.get_tick(pos.symbol)
+        if not tick:
+            return False
+        if pos.type == mt5.POSITION_TYPE_BUY:
+            price = tick.bid
+            close_type = mt5.ORDER_TYPE_SELL
+        else:
+            price = tick.ask
+            close_type = mt5.ORDER_TYPE_BUY
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "position": ticket,
+            "symbol": pos.symbol,
+            "volume": min(volume, pos.volume),
+            "type": close_type,
+            "price": price,
+            "deviation": 10,
+            "magic": 123456,
+            "comment": "partial_close",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        result = mt5.order_send(request)
+        if result.retcode == mt5.TRADE_RETCODE_DONE:
+            logger.info(f"Partial close {volume} on {ticket}")
+            return True
+        logger.error(f"Partial close failed: {result.comment}")
+        return False
+
+    def modify_position(self, ticket, sl=None, tp=None):
+        pos = mt5.positions_get(ticket=ticket)
+        if not pos:
+            return False
+        pos = pos[0]
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "sl": sl if sl else pos.sl,
+            "tp": tp if tp else pos.tp,
+        }
+        result = mt5.order_send(request)
+        return result.retcode == mt5.TRADE_RETCODE_DONE
+
+    def get_symbol_info(self, symbol):
         return mt5.symbol_info(symbol)
 
     def _timeframe_to_mt5(self, timeframe: str) -> int:
-        """Convert string timeframe to MT5 constant."""
         mapping = {
             "M1": mt5.TIMEFRAME_M1,
             "M5": mt5.TIMEFRAME_M5,
